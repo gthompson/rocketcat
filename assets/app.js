@@ -204,7 +204,8 @@
   apply();
 })();
 
-// Event page: station map (Leaflet, loaded only on pages with EVENT_MAP).
+// Event page: station map (Leaflet, loaded only on pages with EVENT_MAP), with tabs that swap the
+// station markers on the same map: Stations | Peak pressure | PGA vertical | PGA horizontal.
 (function () {
   if (typeof EVENT_MAP === "undefined" || typeof L === "undefined") return;
   const el = document.getElementById("map"); if (!el) return;
@@ -217,14 +218,103 @@
   L.control.layers({ "Satellite": sat, "Map": osm }).addTo(map);
   L.control.scale({ imperial: false }).addTo(map);
   const pts = [];
+  const staName = function (s) { return (s.net ? s.net + "." : "") + s.name; };
+  const wfLink = function (s) { return "<br><a href='#sta-" + s.name + "'>waveforms ↓</a>"; };
+
+  // Stations tab: the original map
+  const stations = L.layerGroup();
   EVENT_MAP.stations.forEach(function (s) {
     const color = s.p >= 3 ? "#2b6cb0" : (s.s >= 3 ? "#2f9e44" : "#adb5bd");
-    const m = L.circleMarker([s.lat, s.lon], { radius: 6, color: "#222", weight: 1, fillColor: color, fillOpacity: 0.95 }).addTo(map);
+    const m = L.circleMarker([s.lat, s.lon], { radius: 6, color: "#222", weight: 1, fillColor: color, fillOpacity: 0.95 }).addTo(stations);
     m.bindTooltip(s.name, { permanent: true, direction: "right", className: "sta", offset: [6, 0] });
-    m.bindPopup("<b>" + (s.net ? s.net + "." : "") + s.name + "</b><br>" + s.km + " km from the pad<br>best SNR: pressure " +
-                (s.p || "–") + ", seismic " + (s.s || "–") + "<br><a href='#sta-" + s.name + "'>waveforms ↓</a>");
+    m.bindPopup("<b>" + staName(s) + "</b><br>" + s.km + " km from the pad<br>best SNR: pressure " +
+                (s.p || "–") + ", seismic " + (s.s || "–") + wfLink(s));
     pts.push([s.lat, s.lon]);
   });
+
+  // Value tabs: viridis on a fixed log scale (not per event), so colours compare between events
+  const VIRIDIS = ["#440154", "#482878", "#3e4989", "#31688e", "#26828e", "#1f9e89", "#35b779", "#6ece58", "#b5de2b", "#fde725"];
+  function lerp(a, b, t) {
+    const x = parseInt(a.slice(1), 16), y = parseInt(b.slice(1), 16);
+    const c = [16, 8, 0].map(function (k) { return Math.round(((x >> k) & 255) * (1 - t) + ((y >> k) & 255) * t); });
+    return "rgb(" + c.join(",") + ")";
+  }
+  function colour(f) {                      // f in [0, 1]
+    const u = Math.min(Math.max(f, 0), 1) * (VIRIDIS.length - 1), i = Math.min(Math.floor(u), VIRIDIS.length - 2);
+    return lerp(VIRIDIS[i], VIRIDIS[i + 1], u - i);
+  }
+  const fmt = function (v) { return v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v >= 1 ? v.toFixed(2) : v.toPrecision(2); };
+  const TABS = [
+    { key: "pp", label: "Peak pressure", lo: 10, hi: 1000, unit: "Pa", title: "Peak pressure (Pa)" },
+    { key: "az", label: "PGA vertical", lo: 1, hi: 1000, unit: "mm/s²", g: true, title: "PGA vertical (mm/s²)" },
+    { key: "ah", label: "PGA horizontal", lo: 1, hi: 1000, unit: "mm/s²", g: true, title: "PGA horizontal (mm/s²)" }
+  ];
+  TABS.forEach(function (t) {
+    t.layer = L.layerGroup(); t.n = 0; t.ub = false;
+    EVENT_MAP.stations.forEach(function (s) {
+      const r = s[t.key]; if (!r) return;
+      t.n++;
+      let tip = "<b>" + staName(s) + "</b> · " + s.km + " km<br>", m;
+      if (r.q === "bad" || r.v === null) {
+        m = L.marker([s.lat, s.lon], { icon: L.divIcon({ className: "qc-x", html: "×", iconSize: [16, 16], iconAnchor: [8, 9] }) });
+        tip += "no value: channel failed QC (spikes, dropout, railed or artefact)";
+      } else {
+        const f = (Math.log10(r.v) - Math.log10(t.lo)) / (Math.log10(t.hi) - Math.log10(t.lo));
+        const c = colour(f);
+        m = r.q === "low"
+          ? L.circleMarker([s.lat, s.lon], { radius: 7, color: c, weight: 3, fill: false })
+          : L.circleMarker([s.lat, s.lon], { radius: 8, color: "#111", weight: 1, fillColor: c, fillOpacity: 0.95 });
+        let val = (r.q === "lb" ? "≥ " : "") + fmt(r.v) + " " + t.unit;
+        if (t.g) val += " (" + (r.q === "lb" ? "≥ " : "") + (r.v / 9806.65).toPrecision(2) + " g)";
+        tip += val;
+        if (r.v > t.hi) tip += "<br>> " + t.hi + " " + t.unit + ": top of the colour scale";
+        if (r.v < t.lo) tip += "<br>< " + t.lo + " " + t.unit + ": bottom of the colour scale";
+        if (r.q === "lb") tip += "<br>lower bound (clipped)";
+        if (r.q === "low") tip += "<br>SNR < 3";
+        if (r.ub) { tip += "<br>upper bound: √(N² + E²) of the component peaks"; t.ub = true; }
+      }
+      m.bindTooltip(tip, { direction: "top", offset: [0, -6] });
+      m.bindPopup(tip + wfLink(s));
+      m.addTo(t.layer);
+    });
+  });
+
+  // Legend: a colour bar with decade ticks, plus the QC symbols
+  const legend = L.control({ position: "bottomright" });
+  legend.onAdd = function () { this._div = L.DomUtil.create("div", "map-legend"); return this._div; };
+  legend.show = function (t) {
+    const stops = [];
+    for (let i = 0; i <= 10; i++) stops.push(colour(i / 10) + " " + (i * 10) + "%");
+    const ticks = [];
+    for (let v = t.lo; v <= t.hi * 1.0001; v *= 10) ticks.push("<span>" + v + "</span>");
+    this._div.innerHTML = "<div class='lg-title'>" + t.title + (t.key === "ah" && t.ub ? "<br><span class='muted'>some stations: upper bound</span>" : "") +
+      "</div><div class='lg-bar' style='background:linear-gradient(90deg," + stops.join(",") + ")'></div>" +
+      "<div class='lg-ticks'>" + ticks.join("") + "</div>" +
+      "<div class='lg-keys'><span class='lg-ring'></span> SNR &lt; 3 &nbsp; <span class='lg-x'>×</span> failed QC</div>";
+  };
+
+  // Tabs: swap the marker layer on the same map, so zoom and extent stay as they are
+  const tabs = [{ key: "st", label: "Stations", layer: stations, n: 1 }].concat(TABS.filter(function (t) { return t.n; }));
+  let current = null;
+  const bar = document.createElement("div"); bar.className = "maptabs"; bar.setAttribute("role", "tablist");
+  function select(t) {
+    if (current) map.removeLayer(current.layer);
+    t.layer.addTo(map); current = t;
+    Array.from(bar.children).forEach(function (b) { b.setAttribute("aria-selected", b.dataset.k === t.key ? "true" : "false"); });
+    if (t.key === "st") map.removeControl(legend); else { legend.addTo(map); legend.show(t); }
+    try { localStorage.setItem("rocketcat-map-tab", t.key); } catch (e) { /* storage blocked */ }
+  }
+  if (tabs.length > 1) {
+    tabs.forEach(function (t) {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = t.label; b.dataset.k = t.key;
+      b.setAttribute("role", "tab"); b.addEventListener("click", function () { select(t); }); bar.appendChild(b);
+    });
+    el.parentNode.insertBefore(bar, el);
+  }
+  let saved = null;
+  try { saved = localStorage.getItem("rocketcat-map-tab"); } catch (e) { /* storage blocked */ }
+  select(tabs.find(function (t) { return t.key === saved; }) || tabs[0]);
+
   if (EVENT_MAP.pad) {
     const p = EVENT_MAP.pad;
     L.marker([p.lat, p.lon], { icon: L.divIcon({ className: "", html: "<div style='font-size:22px;color:#e8590c;text-shadow:0 0 3px #000'>★</div>", iconSize: [22, 22], iconAnchor: [11, 13] }) })
